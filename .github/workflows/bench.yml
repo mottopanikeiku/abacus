@@ -7,7 +7,7 @@ on:
     inputs:
       runner:
         type: choice
-        options: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+        options: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
         default: ubuntu-latest
       first:
         description: first ladder step to time
