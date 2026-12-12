@@ -7,6 +7,7 @@ Standard library only. Files already there are skipped, so an interrupted
 download picks up at the file it stopped in.
 """
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -24,6 +25,8 @@ def fetch(url, path):
                 print(f"\r{path.name}: {done / 1e9:.2f} of {size / 1e9:.2f} GB", end="", file=sys.stderr)
     if size > 1e8:
         print(file=sys.stderr)
+    if size and done != size:
+        raise OSError(f"{path.name}: received {done} of {size} bytes")
     part.rename(path)
 
 
@@ -32,7 +35,8 @@ def main():
         sys.exit(__doc__)
     repo, out = sys.argv[1], Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    base = f"https://huggingface.co/{repo}/resolve/main/"
+    revision = os.environ.get("HF_MODEL_REVISION", "main")
+    base = f"https://huggingface.co/{repo}/resolve/{revision}/"
     try:  # bigger models come in shards listed by an index
         with urllib.request.urlopen(base + "model.safetensors.index.json") as r:
             index = r.read()

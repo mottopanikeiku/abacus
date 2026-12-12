@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from bench import run
+from tools.check import PROMPT_IDS, PROMPT_LENGTHS
 
 
 class Checks(unittest.TestCase):
@@ -16,9 +17,10 @@ class Checks(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.out = Path(folder.name)
         metrics = {"argmax_agreement": 1.0, "mean_kl": 0.001, "max_abs_error": 1.2}
-        prompt = {"prompt_tokens": 25, "greedy_tokens": 32, "greedy_match": 14,
-                  "decode": metrics, "prefill": metrics.copy()}
-        self.passed = {"weights": "q8_0", "prompts": [prompt], "tokenizer_match": True, "pass": True}
+        prompts = [{"prompt_id": pid, "prompt_tokens": n, "greedy_tokens": 32, "greedy_match": 14,
+                    "decode": metrics.copy(), "prefill": metrics.copy()}
+                   for pid, n in zip(PROMPT_IDS, PROMPT_LENGTHS, strict=True)]
+        self.passed = {"weights": "q8_0", "prompts": prompts, "tokenizer_match": True, "pass": True}
 
     def child(self, status, contents, flags=()):
         # Record the actual destination so an error cannot leave a reusable report behind.
@@ -61,9 +63,33 @@ sys.exit(int(sys.argv[3]))
     def test_successful_child_cannot_override_bad_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "contradicts"):
             self.child(0, json.dumps({**self.passed, "tokenizer_match": False}))
-        self.passed["prompts"][0]["decode"]["mean_kl"] = 0.05734
+        self.passed["prompts"][0]["decode"]["mean_kl"] = 0.09
         with self.assertRaisesRegex(ValueError, "contradicts"):
             self.child(0, json.dumps(self.passed))
+
+    def test_reference_cannot_drop_a_prompt_or_supply_an_unrelated_continuation(self):
+        import numpy as np
+        from tools.check import _check_reference
+        from tools.reference import PROMPTS, TOKENIZER_CASES
+
+        prompts = [{"text": text, "ids": [i] * PROMPT_LENGTHS[i], "greedy": [0] * 32}
+                   for i, (_, text) in enumerate(PROMPTS)]
+        cases = [{"text": text, "ids": [i]} for i, text in enumerate(TOKENIZER_CASES)]
+        ref = {"prompts": prompts, "tokenizer": cases + prompts}
+        logits = np.zeros((4, 32, 3), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "4 prompts"):
+            _check_reference({**ref, "prompts": prompts[:3]}, logits[:3])
+        with self.assertRaisesRegex(ValueError, "32 positions"):
+            _check_reference(ref, logits[:, :31])
+        with self.assertRaisesRegex(ValueError, "15 tokenizer cases"):
+            _check_reference({**ref, "tokenizer": []}, logits)
+        with self.assertRaisesRegex(ValueError, "unexpected reference input"):
+            _check_reference({**ref, "prompts": [*prompts[:3], prompts[0]]}, logits)
+        with self.assertRaisesRegex(ValueError, "unexpected tokenizer cases"):
+            _check_reference({**ref, "tokenizer": [cases[1], *cases[1:], *prompts]}, logits)
+        logits[-1, -1, 2] = 1
+        with self.assertRaisesRegex(ValueError, "prompt 4: .*disagree"):
+            _check_reference(ref, logits)
 
     def test_model_directory_reference_and_export_must_agree_even_before_building(self):
         directory = self.out / "Qwen3-4B"

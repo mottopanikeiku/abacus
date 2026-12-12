@@ -2,7 +2,7 @@
 
 abacus runs dense Qwen3 models on CPUs in about 1,400 lines of C. The [walkthrough](https://mottopanikeiku.github.io/abacus/) follows 20 engine commits from a scalar float32 loop to quantized kernels for arm64 and x86-64.
 
-On a Graviton4 at eight threads, step 13 ran Qwen3-0.6B at **1,051 tokens/s for prefill** and **185 tokens/s for decode**. Against llama.cpp Q8_0 that was **1.56× prefill but only 1.04× decode**. [Check the ratios](#check-the-speed-ratios-without-a-model) with Python alone, or [run the engine](#run-it) on Linux or an Apple Silicon Mac.
+On a Graviton4 at eight threads, step 13 ran Qwen3-0.6B at **1,051 tokens/s for prefill** and **185 tokens/s for decode**. Against llama.cpp Q8_0 that was **1.56× prefill but only 1.04× decode**. [Check the ratios](#check-the-speed-ratios-without-a-model) with Python alone, or [run the engine](#run-it) on Linux.
 
 ![Graviton4 decode and prefill throughput across steps 1–13 at 1, 4 and 8 threads. Dashed lines show llama.cpp Q8_0.](results/ladder.svg)
 
@@ -59,6 +59,8 @@ Build with a C compiler that supports `_Float16` (GCC 12+ or recent Clang on x86
 - **arm64:** SDOT for single tokens, SMMLA (i8mm) for four-token tiles, or tiled SDOT without i8mm.
 - **x86-64:** AVX2, AVX-VNNI or AVX-512 VNNI.
 - Both architectures have a plain C fallback.
+
+**Apple Silicon:** The macOS 14 measurements above are historical. On macOS 15 the tiny model passed, but the [real int8 check failed](https://github.com/mottopanikeiku/abacus/actions/runs/48915021383/job/150439728011). Check the exact build against the reference before using its results. CI pins the Qwen3-0.6B revision and reports hashes of the checkpoint, export and reference to distinguish different inputs from different computations.
 
 ## The ladder
 
@@ -121,7 +123,7 @@ python3 bench/report.py --pairs results/runners/apple-m1 3
 
 `abacus_check: verified` means a matching check recorded a pass **and** its prompt diagnostics meet the checker’s limits on both paths. For float32 and bfloat16, every greedy token must match and each maximum logit error must be ≤ 0.002. For quantized weights, the [agreement and KL limits](#models) apply to the means across prompts. Missing checks are `unchecked`; a matching failure or contradictory pass stops the report.
 
-Replay checks the recorded numbers, not the original logits or tokenizer outputs. The saved runs identify configurations by step, tree and flags, not by model or individual job. New runs also record the model name and collection ID. Keep each model and machine in its own results directory.
+Replay checks the recorded numbers, not the original logits or tokenizer outputs. The four prompts have distinct lengths (25, 27, 23 and 219 tokens, in order). The historical checks used 32 positions per prompt and folded the tokenizer verdict into the pass flag. New checks must also record the source prompt fingerprints, continuation lengths and tokenizer verdict. The saved runs identify configurations by step, tree and flags, not by model or individual job. New runs also record the model name and collection ID. Keep each model and machine in its own results directory.
 
 ### Collect new measurements
 

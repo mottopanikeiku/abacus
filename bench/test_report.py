@@ -8,6 +8,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from bench import report
+from tools.check import PROMPT_IDS, PROMPT_LENGTHS
 
 
 def sample(job, rep, rate, *, llama=False, q4=False, threads=1):
@@ -18,14 +19,16 @@ def sample(job, rep, rate, *, llama=False, q4=False, threads=1):
             "decode_tok_s": rate, "prefill_tok_s": 1 if llama else 2}
 
 
-def prompt(agreement=1.0, kl=0.001, error=0.002):
+def prompt(index, agreement=1.0, kl=0.001, error=0.002):
     metrics = {"argmax_agreement": agreement, "mean_kl": kl, "max_abs_error": error}
-    return {"prompt_tokens": 25, "greedy_match": 32, "decode": metrics, "prefill": metrics.copy()}
+    return {"prompt_id": PROMPT_IDS[index], "prompt_tokens": PROMPT_LENGTHS[index],
+            "greedy_tokens": 32, "greedy_match": 32,
+            "decode": metrics, "prefill": metrics.copy()}
 
 
 def check():
     return {"index": 0, "tree": "a", "step": "kernel", "weights": "q8_0", "pass": True,
-            "prompts": [prompt()]}
+            "tokenizer_match": True, "prompts": [prompt(i) for i in range(4)]}
 
 
 class Pairing(unittest.TestCase):
@@ -97,12 +100,55 @@ class Pairing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "check.json model"):
             report._read_runs(self.path, None)
 
+    def test_complete_coverage_is_required_before_verification(self):
+        item = check()
+        # All other prompts pass; omitting the failed one must not buy a pass.
+        item["prompts"][2]["decode"]["mean_kl"] = 0.1
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            report.check_passed(item, "", "check")
+        item["prompts"].pop(2)
+        with self.assertRaisesRegex(ValueError, "4 prompt results"):
+            report.check_passed(item, "", "check")
+        item = check()
+        item["prompts"][1]["greedy_tokens"] = item["prompts"][1]["greedy_match"] = 15
+        with self.assertRaisesRegex(ValueError, "greedy token counts"):
+            report.check_passed(item, "", "check")
+
+    def test_a_passing_prompt_cannot_replace_another(self):
+        item = check()
+        item["prompts"][2] = prompt(0)
+        with self.assertRaisesRegex(ValueError, "prompt 3: unexpected prompt_tokens"):
+            report.check_passed(item, "", "check")
+        item["prompts"][2]["prompt_tokens"] = PROMPT_LENGTHS[2]
+        with self.assertRaisesRegex(ValueError, "prompt 3: unexpected prompt identity"):
+            report.check_passed(item, "", "check")
+
+    def test_only_historical_records_may_omit_coverage_fields(self):
+        path = self.out / "check.json"
+        item = check()
+        del item["tokenizer_match"]
+        for ids in ({"model": "Qwen"}, {"collection": "now", "model": "Qwen"}):
+            path.write_text(json.dumps([{**item, **ids}]))
+            with self.assertRaisesRegex(ValueError, "tokenizer verdict"):
+                report._read_checks(path)
+        for row in item["prompts"]:
+            del row["greedy_tokens"]
+        path.write_text(json.dumps([{**item, "collection": "now", "model": "Qwen", "tokenizer_match": True}]))
+        with self.assertRaisesRegex(ValueError, "greedy token counts"):
+            report._read_checks(path)
+        for row in item["prompts"]:
+            del row["prompt_id"]
+        path.write_text(json.dumps([item]))
+        self.assertEqual(report._read_checks(path)[None, 0, "a", ""], ("kernel", None, True))
+
     def test_quantized_limits_are_inclusive_means_for_each_path(self):
         for weights, flags, low, high in (("q8_0", "", 0.8, 0.04), ("q4_0", "--q4", 0.6, 0.50)):
             for mode in ("decode", "prefill"):
                 for key, delta in (("argmax_agreement", -0.001), ("mean_kl", 0.001)):
                     with self.subTest(weights=weights, mode=mode, metric=key):
-                        item = {**check(), "weights": weights, "prompts": [prompt(1, 0), prompt(low, high)]}
+                        item = {**check(), "weights": weights,
+                                "prompts": [prompt(0, 1, 0), prompt(1, low, high),
+                                            prompt(2, 1, 0), prompt(3, low, high)]}
                         self.assertTrue(report.check_passed(item, flags, "check"))
                         item["prompts"][1][mode][key] += delta
                         with self.assertRaisesRegex(ValueError, "contradicts"):
@@ -110,11 +156,12 @@ class Pairing(unittest.TestCase):
 
     def test_float_checks_require_every_greedy_token_and_each_error_bound(self):
         for weights in ("f32", "bf16"):
-            item = {**check(), "weights": weights, "prompts": [prompt(), prompt()]}
+            item = {**check(), "weights": weights}
             self.assertTrue(report.check_passed(item, "", "check"))
-            for change in ({"greedy_match": 31}, {"greedy_tokens": 33}, prompt(error=0.00201)):
-                with self.subTest(weights=weights, change=change), self.assertRaisesRegex(ValueError, "contradicts"):
-                    item["prompts"][1] = {**prompt(), **change}
+            for change in ({"greedy_match": 31}, {"greedy_tokens": 33}, prompt(1, error=0.00201)):
+                reason = "greedy token counts" if change.get("greedy_tokens", 32) != 32 else "contradicts"
+                with self.subTest(weights=weights, change=change), self.assertRaisesRegex(ValueError, reason):
+                    item["prompts"][1] = {**prompt(1), **change}
                     report.check_passed(item, "", "check")
 
     def test_malformed_diagnostics_cannot_verify_a_run(self):
@@ -128,9 +175,9 @@ class Pairing(unittest.TestCase):
 
     def test_failed_or_ambiguous_check_never_publishes_a_ratio_or_chart(self):
         self.save([sample("a", 0, 4), sample("a", 0, 2, llama=True)])
-        failed = {**check(), "pass": False}
+        failed = {**check(), "pass": False, "tokenizer_match": False}
         path = self.out / "check.json"
-        inflated = {**check(), "prompts": [prompt() for _ in range(4)]}
+        inflated = check()
         inflated["prompts"][0]["decode"]["mean_kl"] = 0.22636  # mean 0.05734, limit 0.02
         for contents, reason in [(json.dumps([failed]), "check failed"),
                                  (json.dumps([inflated]), "contradicts"),

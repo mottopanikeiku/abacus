@@ -12,6 +12,7 @@ The pass rule is the same for every commit:
 Teacher forcing runs twice: one token at a time (the decode path) and the
 whole sequence in one call (the prefill path).
 """
+import hashlib
 import json
 import subprocess
 import sys
@@ -19,23 +20,36 @@ import tempfile
 from pathlib import Path
 from statistics import mean
 
+if __package__:
+    from .reference import PROMPTS, STEPS, TOKENIZER_CASES
+else:
+    from reference import PROMPTS, STEPS, TOKENIZER_CASES
+
+# The historical diagnostics stored only the four distinct token counts.
+# New rows also carry the identity of the source prompt, before chat wrapping.
+PROMPT_LENGTHS = (25, 27, 23, 219)
+PROMPT_IDS = tuple(hashlib.sha256(text.encode()).hexdigest() for _, text in PROMPTS)
 MAX_ABS_ERROR = 0.002
 QUANTIZED = {"q8_0": (0.90, 0.02), "q4_0": (0.80, 0.25)}  # minimum argmax agreement, maximum mean KL
 
 
-def numerical_passed(weights, prompts, where):
+def numerical_passed(weights, prompts, where, *, legacy=False):
     """Shared with the standard-library replay. Check both paths, not their pooled mean."""
-    if not isinstance(prompts, list) or not prompts:
-        raise ValueError(f"{where}: missing prompt results")
+    if not isinstance(prompts, list) or len(prompts) != len(PROMPTS):
+        raise ValueError(f"{where}: expected {len(PROMPTS)} prompt results")
     exact = weights in ("f32", "bf16")
     ok = True
     for i, row in enumerate(prompts):
         at = f"{where}: prompt {i + 1}"
-        if not isinstance(row, dict) or type(row.get("prompt_tokens")) is not int or row["prompt_tokens"] <= 0:
-            raise ValueError(f"{at}: invalid prompt_tokens")
+        if (not isinstance(row, dict) or type(row.get("prompt_tokens")) is not int
+                or row["prompt_tokens"] != PROMPT_LENGTHS[i]):
+            raise ValueError(f"{at}: unexpected prompt_tokens")
+        if row.get("prompt_id", PROMPT_IDS[i] if legacy else None) != PROMPT_IDS[i]:
+            raise ValueError(f"{at}: unexpected prompt identity")
         # Saved checks predate greedy_tokens; tools/reference.py generated 32 tokens per prompt.
-        count, matched = row.get("greedy_tokens", 32), row.get("greedy_match")
-        if type(count) is not int or count <= 0 or type(matched) is not int or not 0 <= matched <= count:
+        count = row.get("greedy_tokens", STEPS if legacy else None)
+        matched = row.get("greedy_match")
+        if type(count) is not int or count != STEPS or type(matched) is not int or not 0 <= matched <= count:
             raise ValueError(f"{at}: invalid greedy token counts")
         if exact and matched != count:
             ok = False
@@ -55,6 +69,25 @@ def numerical_passed(weights, prompts, where):
     agreement, kl = QUANTIZED[weights]
     return all(mean(r[mode]["argmax_agreement"] for r in prompts) >= agreement
                and mean(r[mode]["mean_kl"] for r in prompts) <= kl for mode in ("decode", "prefill"))
+
+
+def _check_reference(ref, logits):
+    count = len(PROMPTS)
+    cases = len(TOKENIZER_CASES) + count
+    if (len(ref["prompts"]) != count or len(ref["tokenizer"]) != cases
+            or logits.ndim != 3 or logits.shape[:2] != (count, STEPS) or not logits.shape[2]):
+        raise ValueError(f"expected {count} prompts × {STEPS} positions and {cases} tokenizer cases")
+    if [case["text"] for case in ref["tokenizer"][:-count]] != TOKENIZER_CASES:
+        raise ValueError("unexpected tokenizer cases")
+    for i, (prompt, scores) in enumerate(zip(ref["prompts"], logits, strict=True)):
+        kind, text = PROMPTS[i]
+        case = ref["tokenizer"][i - count]
+        if (len(prompt["ids"]) != PROMPT_LENGTHS[i] or case["ids"] != prompt["ids"]
+                or case["text"] != prompt["text"]
+                or (text not in prompt["text"] if kind == "chat" else text != prompt["text"])):
+            raise ValueError(f"prompt {i + 1}: unexpected reference input")
+        if prompt["greedy"] != scores.argmax(axis=-1).tolist():
+            raise ValueError(f"prompt {i + 1}: greedy tokens disagree with reference logits")
 
 
 def run(cmd):
@@ -86,6 +119,7 @@ def main():
     abacus = [abacus, model, *flags]
     ref = json.loads((Path(ref_dir) / "ref.json").read_text())
     ref_logits = np.load(Path(ref_dir) / "logits.npy", mmap_mode="r")
+    _check_reference(ref, ref_logits)
     weights = run([*abacus, "--info"]).split("weights=")[1].split()[0]
 
     bad = [c["text"] for c in ref["tokenizer"] if run([*abacus, "--tokenize", c["text"]]).split() !=
@@ -101,7 +135,8 @@ def main():
         if len(out) != len(greedy):
             sys.exit(f"expected {len(greedy)} greedy tokens, got {len(out)}")
         same = next((i for i, (a, b) in enumerate(zip(out, greedy)) if a != b), len(greedy))
-        row = {"prompt_tokens": len(ids), "greedy_tokens": len(greedy), "greedy_match": same}
+        row = {"prompt_id": PROMPT_IDS[len(report["prompts"])], "prompt_tokens": len(ids),
+               "greedy_tokens": len(greedy), "greedy_match": same}
         ref_lp = log_softmax(np.asarray(logits))
         for name, chunk in (("decode", 1), ("prefill", 0)):
             with tempfile.NamedTemporaryFile(suffix=".f32") as f:
@@ -112,7 +147,7 @@ def main():
             lp = log_softmax(got)
             row[name] = {
                 "max_abs_error": float(np.abs(got - logits).max()),
-                "argmax_agreement": float((got.argmax(-1) == np.asarray(logits).argmax(-1)).mean()),
+                "argmax_agreement": float((got.argmax(-1) == greedy).mean()),
                 "mean_kl": float((np.exp(ref_lp) * (ref_lp - lp)).sum(-1).mean()),
             }
         report["prompts"].append(row)

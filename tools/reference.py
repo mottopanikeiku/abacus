@@ -10,10 +10,6 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
 STEPS = 32
 
 PROMPTS = [
@@ -49,6 +45,10 @@ TOKENIZER_CASES = [
 
 
 def main():
+    import numpy as np
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     model_dir, out = Path(sys.argv[1]).expanduser(), Path(sys.argv[2])

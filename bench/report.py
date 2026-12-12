@@ -64,12 +64,12 @@ def validate_weights(weights, flags, where):
         raise ValueError(f"{where}: unexpected weights for {flags or 'default'} configuration")
 
 
-def check_passed(item, flags, where):
+def check_passed(item, flags, where, *, legacy=False):
     if not isinstance(item, dict) or type(item.get("pass")) is not bool:
         raise ValueError(f"{where}: expected a boolean check verdict")
     validate_weights(item.get("weights"), flags, where)
-    numeric = numerical_passed(item["weights"], item.get("prompts"), where)
-    tokenizer = item.get("tokenizer_match", True)
+    numeric = numerical_passed(item["weights"], item.get("prompts"), where, legacy=legacy)
+    tokenizer = item.get("tokenizer_match", True if legacy else None)
     if type(tokenizer) is not bool:
         raise ValueError(f"{where}: invalid tokenizer verdict")
     # A legacy failure may be due to a tokenizer mismatch that wasn't recorded separately.
@@ -109,7 +109,7 @@ def _read_checks(path):
         key = collection, index, item["tree"], flags
         if key in checks:
             raise ValueError(f"{where}: duplicate check for {key}")
-        checks[key] = item["step"], model, check_passed(item, flags, where)
+        checks[key] = item["step"], model, check_passed(item, flags, where, legacy=model is None)
     return checks
 
 

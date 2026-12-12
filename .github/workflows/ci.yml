@@ -44,6 +44,9 @@ jobs:
 
   qwen3:
     # the real Qwen3-0.6B, checked against transformers in float32
+    env:
+      HF_MODEL_REVISION: c1899de289a04d12100db370d81485cdf75e47ca
+      UV_PYTHON: "3.14"
     strategy:
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-latest, macos-15]
@@ -56,9 +59,20 @@ jobs:
           path: |
             models
             ref
-          key: qwen3-0.6b-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/reference.py', 'uv.lock') }}
-      - run: make && make model
+          key: qwen3-0.6b-${{ env.HF_MODEL_REVISION }}-${{ runner.os }}-${{ runner.arch }}-py${{ env.UV_PYTHON }}-${{ hashFiles('tools/reference.py', 'uv.lock') }}
+      - name: Build and fingerprint the input and export
+        run: |
+          cc --version
+          make && make model
+          echo 'f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b  models/Qwen3-0.6B/model.safetensors' | shasum -a 256 -c -
+          shasum -a 256 models/Qwen3-0.6B/*.json model.bin
       - run: test -f ref/ref.json || uv run tools/reference.py models/Qwen3-0.6B ref
-      - run: ./abacus model.bin --info
-      - run: uv run tools/check.py ./abacus model.bin ref
+      - run: shasum -a 256 ref/ref.json ref/logits.npy && ./abacus model.bin --info
+      - id: int8
+        run: uv run tools/check.py ./abacus model.bin ref
       - run: uv run tools/check.py ./abacus model.bin ref --q4
+      - name: Compare a lower optimization level on the same inputs after an int8 failure
+        if: failure() && steps.int8.outcome == 'failure'
+        run: |
+          make -B abacus CFLAGS=-O1
+          uv run tools/check.py ./abacus model.bin ref
