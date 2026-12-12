@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "https://github.com/mottopanikeiku/abacus"
 # (results dir, threads, machine name) for the bars
-MACHINES = [("results", 8, "Graviton4, 8 threads"), ("results/runners/neoverse-n2", 4, "Neoverse-N2 runner, 4 threads"),
+MACHINES = [("results", 8, "Graviton4, 8 threads requested"), ("results/runners/neoverse-n2", 4, "Neoverse-N2 runner, 4 threads"),
             ("results/runners/epyc-9v74", 4, "EPYC 9V74 runner, 4 threads"),
             ("results/runners/apple-m1", 1, "Apple M1 runner, 1 thread")]
 CONTEXT = 12  # most diff lines shown per step
@@ -75,8 +75,9 @@ def bar(value, before, top):
     width = lambda v: 100 * math.log(max(v, 1)) / math.log(top)  # noqa: E731
     tick = f'<i style="left:{width(before):.1f}%"></i>' if before else ""
     gain = f" <em>{value / before:.2f}x</em>" if before else ""
+    rate = f"{value:.2f}" if value < 10 else f"{value:,.0f}"
     return (f'<span class="track"><b style="width:{width(value):.1f}%"></b>{tick}</span>'
-            f'<span class="num">{value:,.0f}{gain}</span>')
+            f'<span class="num">{rate}{gain}</span>')
 
 
 def bar_rows(label, now, before, top):
@@ -175,12 +176,10 @@ footer { margin-top: 3rem; color: var(--dim); font-size: .85rem; }
 <body>
 <main>
 <h1>abacus, one commit at a time</h1>
-<p class="lede">abacus is a CPU inference engine for Qwen3 in {{lines}} lines of C, which started as a
-float32 loop and got faster one commit at a time. This page goes through the {{count}} commits that touch
-the engine, with what each one does, the lines that do it and the tokens per second it reached on
-Qwen3-0.6B. The bars use a log scale that starts at 1 token/s, and the tick on each bar marks the step
-before.</p>
-<p class="lede">The code and the saved results live at <a href="https://github.com/mottopanikeiku/abacus">github.com/mottopanikeiku/abacus</a>.</p>
+<p class="lede"><a href="https://github.com/mottopanikeiku/abacus">abacus</a> runs Qwen3 on CPUs
+in {{lines}} lines of C. Follow {{count}} commits from a scalar loop to quantized kernels.
+Each bar shows median tokens/s on Qwen3-0.6B, on a log scale starting at 1.
+The tick marks the preceding result on that machine. For 4-bit weights it marks int8 at the same step.</p>
 {{steps}}
 <footer>Decode is 128 tokens and prefill a 128-token prompt, and each bar is the median of interleaved
 runs from <code>bench/run.py</code>. The Graviton4 numbers in <code>results/</code> cover steps 1 to 13,

@@ -17,11 +17,44 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-import numpy as np
+from statistics import mean
 
 MAX_ABS_ERROR = 0.002
 QUANTIZED = {"q8_0": (0.90, 0.02), "q4_0": (0.80, 0.25)}  # minimum argmax agreement, maximum mean KL
+
+
+def numerical_passed(weights, prompts, where):
+    """Shared with the standard-library replay. Check both paths, not their pooled mean."""
+    if not isinstance(prompts, list) or not prompts:
+        raise ValueError(f"{where}: missing prompt results")
+    exact = weights in ("f32", "bf16")
+    ok = True
+    for i, row in enumerate(prompts):
+        at = f"{where}: prompt {i + 1}"
+        if not isinstance(row, dict) or type(row.get("prompt_tokens")) is not int or row["prompt_tokens"] <= 0:
+            raise ValueError(f"{at}: invalid prompt_tokens")
+        # Saved checks predate greedy_tokens; tools/reference.py generated 32 tokens per prompt.
+        count, matched = row.get("greedy_tokens", 32), row.get("greedy_match")
+        if type(count) is not int or count <= 0 or type(matched) is not int or not 0 <= matched <= count:
+            raise ValueError(f"{at}: invalid greedy token counts")
+        if exact and matched != count:
+            ok = False
+        for mode in ("decode", "prefill"):
+            metrics = row.get(mode)
+            if not isinstance(metrics, dict):
+                raise ValueError(f"{at}: missing {mode} metrics")
+            for key in ("max_abs_error", "argmax_agreement", "mean_kl"):
+                value = metrics.get(key)
+                upper = 1 if key == "argmax_agreement" else sys.float_info.max
+                if type(value) not in (int, float) or not 0 <= value <= upper:
+                    raise ValueError(f"{at}: invalid {mode} {key}")
+            if exact and metrics["max_abs_error"] > MAX_ABS_ERROR:
+                ok = False
+    if exact:
+        return ok
+    agreement, kl = QUANTIZED[weights]
+    return all(mean(r[mode]["argmax_agreement"] for r in prompts) >= agreement
+               and mean(r[mode]["mean_kl"] for r in prompts) <= kl for mode in ("decode", "prefill"))
 
 
 def run(cmd):
@@ -29,6 +62,8 @@ def run(cmd):
 
 
 def log_softmax(x):
+    import numpy as np
+
     x = x.astype(np.float64)
     x = x - x.max(axis=-1, keepdims=True)
     return x - np.log(np.exp(x).sum(axis=-1, keepdims=True))
@@ -45,27 +80,28 @@ def main():
     args = [a for a in args if a != "--q4"]
     if len(args) != 3:
         sys.exit(__doc__)
+    import numpy as np
+
     abacus, model, ref_dir = args
     abacus = [abacus, model, *flags]
     ref = json.loads((Path(ref_dir) / "ref.json").read_text())
     ref_logits = np.load(Path(ref_dir) / "logits.npy", mmap_mode="r")
     weights = run([*abacus, "--info"]).split("weights=")[1].split()[0]
-    exact = weights in ("f32", "bf16")
-    ok = True
 
     bad = [c["text"] for c in ref["tokenizer"] if run([*abacus, "--tokenize", c["text"]]).split() !=
            [str(i) for i in c["ids"]]]
     print(f"tokenizer: {len(ref['tokenizer']) - len(bad)}/{len(ref['tokenizer'])} cases match")
     for text in bad:
         print(f"  mismatch: {text[:60]!r}")
-    ok &= not bad
 
-    report = {"weights": weights, "prompts": []}
-    for p, logits in zip(ref["prompts"], ref_logits):
+    report = {"weights": weights, "tokenizer_match": not bad, "prompts": []}
+    for p, logits in zip(ref["prompts"], ref_logits, strict=True):
         ids, greedy = p["ids"], p["greedy"]
         out = [int(t) for t in run([*abacus, "--ids", " ".join(map(str, ids)), "-n", str(len(greedy))]).split()]
+        if len(out) != len(greedy):
+            sys.exit(f"expected {len(greedy)} greedy tokens, got {len(out)}")
         same = next((i for i, (a, b) in enumerate(zip(out, greedy)) if a != b), len(greedy))
-        row = {"prompt_tokens": len(ids), "greedy_match": same}
+        row = {"prompt_tokens": len(ids), "greedy_tokens": len(greedy), "greedy_match": same}
         ref_lp = log_softmax(np.asarray(logits))
         for name, chunk in (("decode", 1), ("prefill", 0)):
             with tempfile.NamedTemporaryFile(suffix=".f32") as f:
@@ -85,17 +121,8 @@ def main():
               f"decode err {d['max_abs_error']:.2g} agree {d['argmax_agreement']:.0%} kl {d['mean_kl']:.2g} | "
               f"prefill err {f['max_abs_error']:.2g} agree {f['argmax_agreement']:.0%} kl {f['mean_kl']:.2g}")
 
-    rows = report["prompts"]
-    modes = [r[m] for r in rows for m in ("decode", "prefill")]
-    if exact:
-        ok &= all(r["greedy_match"] == len(p["greedy"]) for r, p in zip(rows, ref["prompts"]))
-        ok &= all(m["max_abs_error"] <= MAX_ABS_ERROR for m in modes)
-    else:
-        agreement, kl = QUANTIZED[weights]
-        for mode in ("decode", "prefill"):
-            ok &= np.mean([r[mode]["argmax_agreement"] for r in rows]) >= agreement
-            ok &= np.mean([r[mode]["mean_kl"] for r in rows]) <= kl
-    report["pass"] = bool(ok)
+    ok = numerical_passed(weights, report["prompts"], "check") and report["tokenizer_match"]
+    report["pass"] = ok
     print(f"{'PASS' if ok else 'FAIL'} ({weights} weights)")
     if json_out:
         Path(json_out).write_text(json.dumps(report, indent=1))

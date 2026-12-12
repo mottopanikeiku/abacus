@@ -7,12 +7,14 @@ lines of that commit's diff that the page shows.
 
 ## scalar fp32 engine
 <!-- show src/model.c "static void matmul" -->
-The first commit runs the whole model in float32, one token at a time on one
-thread, and every matrix-vector product is a plain double loop. It runs
-Qwen3's layers the way transformers does (RMSNorm, grouped-query attention
-with a norm on each query and key head, rotary embeddings and a SwiGLU MLP),
-and its logits match transformers to within 0.002, which is the check every
-later step has to pass.
+The first commit runs Qwen3 in float32, one token at a time on one thread.
+Every matrix-vector product is a plain double loop. The scalar engine has no
+thread option, even in the eight-thread group below.
+
+For float32 and bfloat16 weights, every greedy token must match Transformers.
+On the reference sequence, the largest absolute logit error must be at most
+0.002 for both decode and prefill. Quantized weights use different limits
+starting at step 5.
 
 ## threads
 <!-- show src/model.c "static void matmul_rows" -->
@@ -39,8 +41,9 @@ Decoding reads every weight once per token, so the bytes per weight set the
 speed. Weights become int8 in blocks of 32 with one scale per block (the
 numbers of llama.cpp's Q8_0), activations are quantized the same way before
 each product, and SDOT multiplies 16 byte pairs per instruction into int32
-sums. From here on the check asks for the same next token and a small KL
-divergence instead of matching logits.
+sums. The int8 check requires at least 90% agreement on the top token and
+mean KL divergence at most 0.02. For the 4-bit weights in step 17 the limits
+are 80% and 0.25. Decode and prefill must each pass on the reference sequence.
 
 ## spin-wait pool
 <!-- show src/pool.c "== seen) cpu_relax()" -->
@@ -49,10 +52,11 @@ a sleeping thread through a condition variable costs more than many of the
 jobs do, so idle workers now spin on an atomic counter instead of sleeping.
 
 ## batched prefill
-<!-- show src/model.c "forward_batch" -->
-The prompt still went through the model one token at a time, reading every
-weight once per token. Now up to 128 prompt tokens go through each layer
-together, so each weight read from memory is used for all of them.
+<!-- show src/matmul.c "static void tile_2x4" -->
+Prefill now sends up to 128 tokens through each layer together. The original
+forward_batch comment says weights are read once per batch, but the SDOT
+kernel below loads two rows of weights for four tokens at a time. A full
+batch takes 32 such tiles per row pair. Later loads can hit the cache.
 
 ## i8mm prefill
 <!-- show src/matmul.c "A 4x4 tile is four of them" -->
